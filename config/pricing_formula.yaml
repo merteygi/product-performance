@@ -1,0 +1,176 @@
+# Product Performance — continuous pricing score formula
+# Six ranked signals and a continuous competitor price gap, each on a signed scale.
+
+version: 6
+description: Rank signals + continuous competitor gap + size variety + EOL actions
+
+# Illustrative settings for the sample catalogue
+weights:
+  ST: 25
+  stock: 15
+  CTR: 10
+  payment: 15
+  coming_14d: 10
+  competitor: 15
+  size_variety: 10
+
+st_cat_cols: [type, is_teamwear, brand_cat]
+ctr_cat_cols: [type, is_teamwear, brand_cat]
+st_boost: 1.0
+st_cat_min_qty_sold: 25
+ctr_cat_min_impr: 100   # peer CTR baseline needs material impressions too
+
+signals:
+  # Percentile of sell_through within peer group → continuous [-1, +1]
+  # Tie-break: more qty sold = better; more stock with same ST = worse
+  ST:
+    kind: rank_signed
+    value_col: sell_through
+    group_cols: [type, is_teamwear, brand_cat]
+    ascending: true
+    tiebreak_cols:
+      - col: qty_sold_7d
+        ascending: true
+      - col: mw_stock_qty
+        ascending: false
+    amp: 1.0
+    missing: 0.0
+
+  # More stock value → worse (same scale as other rank_signed signals).
+  # Avoid share_signed: inventory is skewed, so most SKUs piled at ~-0.9.
+  stock:
+    kind: rank_signed
+    value_col: mw_stock_value
+    ascending: false
+    fillna: 0.0
+    tiebreak_cols:
+      - col: mw_stock_qty
+        ascending: false
+    amp: 1.0
+    missing: 0.0
+
+  CTR:
+    kind: rank_signed
+    value_col: CTR
+    group_cols: [type, is_teamwear, brand_cat]
+    ascending: true
+    tiebreak_cols:
+      - col: clicks
+        ascending: true
+      - col: impr
+        ascending: true
+    amp: 1.0
+    missing: 0.0
+
+  payment:
+    kind: rank_signed
+    value_col: payment_score
+    ascending: true
+    # No fillna: missing/unreliable → signal 0. Features set 1.0 when no payment history.
+    tiebreak_cols:
+      - col: mw_stock_value
+        ascending: false
+    amp: 1.0
+    missing: 0.0
+
+  # higher coming pressure → worse (ascending false)
+  coming_14d:
+    kind: rank_signed
+    value_col: coming_14d_score
+    ascending: false
+    # No fillna: no inbound → score 0 in features; thin stock+tiny PO → NaN → signal 0
+    tiebreak_cols:
+      - col: mw_stock_value
+        ascending: true
+    amp: 1.0
+    missing: 0.0
+
+  # Continuous vs closest competitor: gap% = (our_price - min_comp) / our_price
+  # cheaper → +1, parity → 0, more expensive → -1 (linear between knots; unknown → 0)
+  competitor:
+    kind: absolute
+    value_col: comp_price_gap_pct
+    knots:
+      - [-0.25, 1.0]    # ≥25% cheaper than cheapest main comp
+      - [0.0, 0.0]      # at parity
+      - [0.25, -1.0]    # ≥25% more expensive
+    missing: 0.0
+
+  # sales_choice = size variety (full curve ≈ 100, broken curve → 0)
+  size_variety:
+    kind: rank_signed
+    value_col: sales_choice
+    group_cols: [type, is_teamwear]
+    ascending: true
+    fillna: 50.0              # unknown variety → mid / neutral-ish
+    tiebreak_cols:
+      - col: mw_stock_qty
+        ascending: false      # same choice + more stock → slightly worse
+    amp: 1.0
+    missing: 0.0
+
+actions:
+  # primary_action = what to do (not status labels).
+  # Priority: ProtectDemand → Aggressive/PriceDown → CompetitorReview →
+  # CancelOrDelayInbound → FixSizeCurve → BoostAds → PriceUp → Watch → Hold
+  # Price/competitor beat cancel-PO when we are clearly expensive vs comps.
+  # PostEolInbound / NearOrPastEOL / LowSalesChoice are action_flags only.
+  price_down:
+    score_max: -0.22
+    max_accepted_st: 3
+    min_since_fs_days: 14
+    exclude_teamwear: true          # TW holdout — overridden when expensive or near EOL
+    exclude_types: [customisation]
+    aggressive_score_max: -0.48
+  price_up:
+    score_min: 0.22
+    min_accepted_sales_choice: 45   # need decent size run to raise price
+    min_accepted_st: 5
+    exclude_recent_price_change: true
+    require_not_at_rrp: true
+    increase_min: 0.02
+    increase_max: 0.08
+  # Non-price levers (EOL + size variety + competitor)
+  levers:
+    protect_st_signal_min: 0.35
+    protect_stock_signal_min: 0.25
+    protect_stock_qty_max: 25
+    protect_min_sales_choice: 40
+    cancel_coming_signal_max: -0.25
+    cancel_st_signal_max: -0.15
+    cancel_qty_coming_min: 10   # ignore tiny inbound; CancelOrDelay only when material
+    size_variety_sales_choice_max: 35
+    size_variety_stock_qty_min: 8
+    ads_ctr_signal_max: -0.30
+    ads_st_signal_min: -0.15
+    ads_stock_qty_min: 5
+    ads_min_sales_choice: 40
+    competitor_signal_max: -0.35          # flag / CompetitorReview threshold
+    comp_markdown_signal_max: -0.50       # severe miss → markdown (incl. TW override)
+    watch_score_max: -0.10
+    near_eol_days: 60
+    post_eol_qty_min: 1
+    allow_teamwear_markdown_near_eol: true
+    allow_teamwear_markdown_when_expensive: true
+
+constants:
+  num_days_for_paying_bill: 30
+  # Sell-through window (dashboard can switch 7 / 14 / 28 and re-score).
+  # Absolute ST action cutoffs scale with window / 7.
+  sales_for_n_days: 7
+  # Ratio reliability: blank input → signal 0 (excluded from peer ranks).
+  # ST% until product is old enough and qty_sold + stock is material.
+  st_min_age_days: 14
+  st_min_exposure_qty: 15
+  # CTR needs enough impressions over the ads window (totals, not daily avg).
+  ctr_min_impressions: 100
+  # Payment score needs enough € weighted payment; else NaN (no history → 1.0).
+  payment_min_weighted: 100
+  # Coming pressure ratio needs a stock-value base; large PO still counts absolute.
+  coming_min_stock_value: 50
+  coming_min_value_abs: 100
+  coming_soon_n_days: 14
+  gss_lookback_days: 28
+  competitor_lookback_days: 28
+  daily_prices_lookback_days: 50
+  vat_default: 1.21
